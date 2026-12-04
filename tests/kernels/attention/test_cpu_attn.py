@@ -1542,6 +1542,58 @@ def test_amx_spec_decode_gqa_correctness(
     )
 
 
+@pytest.mark.parametrize(
+    ("isa", "kv_cache_dtype"),
+    [
+        ("amx", "auto"),
+        ("amx", "fp8_e4m3"),
+        ("vec", "auto"),
+        ("vec", "fp8_e4m3"),
+        ("vec16", "auto"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("seq_lens", "num_heads", "sliding_window", "num_threads"),
+    [
+        pytest.param([(8, 4096)], (16, 2), None, 8, id="kv_split_q8"),
+        pytest.param([(16, 4096)], (16, 2), None, 8, id="kv_split_q16"),
+        pytest.param([(5, 512)] * 8, (16, 2), None, 8, id="batched_q5"),
+        pytest.param([(16, 512)] * 8, (16, 2), None, 8, id="batched_q16"),
+        pytest.param(
+            [(8, 2048), (12, 2048)], (32, 4), 1024, 8, id="sliding_window_split"
+        ),
+        pytest.param([(64, 545)], (80, 40), None, 20, id="trailing_split_masked_iter"),
+    ],
+)
+def test_cpu_attn_q_coalesce(
+    isa: str,
+    kv_cache_dtype: str,
+    seq_lens: list[tuple[int, int]],
+    num_heads: tuple[int, int],
+    sliding_window: int | None,
+    num_threads: int,
+) -> None:
+    if isa == "amx" and not torch.cpu._is_amx_tile_supported():
+        pytest.skip("no AMX support.")
+    if kv_cache_dtype != "auto" and not torch.cpu._is_avx512_supported():
+        pytest.skip("no AVX-512 support.")
+    with set_default_torch_num_threads(num_threads):
+        varlen_with_paged_kv(
+            seq_lens=seq_lens,
+            num_heads=num_heads,
+            head_size=128,
+            sliding_window=sliding_window,
+            dtype=torch.bfloat16,
+            block_size=32,
+            soft_cap=None,
+            num_blocks=160,
+            use_alibi=True,
+            use_sink=True,
+            isa=isa,
+            kv_cache_dtype=kv_cache_dtype,
+        )
+
+
 # ---------------------------------------------------------------------------
 # AMX_FP8 (Diamond Rapids) tests
 # ---------------------------------------------------------------------------

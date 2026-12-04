@@ -1,9 +1,10 @@
 #ifndef CPU_ATTN_HPP
 #define CPU_ATTN_HPP
 
-#include <type_traits>
+#include <algorithm>
 #include <cstddef>
 #include <numeric>
+#include <type_traits>
 
 #if defined(__APPLE__)
   #include <sys/sysctl.h>
@@ -427,6 +428,7 @@ class AttentionScheduler {
   };
 
   static constexpr int32_t MaxQTileIterNum = 128;
+  static constexpr int32_t MaxCoalesceQTileMult = 4;
 
   torch::Tensor schedule(const ScheduleInput& input) const {
     const bool causal = input.causal;
@@ -465,6 +467,38 @@ class AttentionScheduler {
       }
       return 1;
     };
+
+    // Coalesce up to MaxCoalesceQTileMult Q-tile iterations per grouped
+    // workitem for L2 KV reuse when coalesced tasks still saturate thread_num.
+    const auto q_tile_step = [&](const int32_t req_id, const bool coalesce) {
+      const int32_t group = request_q_head_group(req_id);
+      const int32_t base = max_num_q_per_iter / group;
+      if (!coalesce || group <= 1 || request_q_token_num(req_id) <= base) {
+        return base;
+      }
+      return std::min<int32_t>(default_tile_size / group,
+                               MaxCoalesceQTileMult * base);
+    };
+    const int64_t min_coalesced_tasks = 2 * static_cast<int64_t>(thread_num);
+    int64_t coalesced_tasks = 0;
+    for (int32_t req_id = 0;
+         req_id < input.num_reqs && coalesced_tasks < min_coalesced_tasks;
+         ++req_id) {
+      const int32_t group = request_q_head_group(req_id);
+      const int32_t step = q_tile_step(req_id, true);
+      const int32_t q_tiles = (request_q_token_num(req_id) + step - 1) / step;
+      const int32_t kv_len =
+          sliding_window_size != -1
+              ? std::min(input.seq_lens[req_id], sliding_window_size + step)
+              : input.seq_lens[req_id];
+      const int32_t kv_splits =
+          input.enable_kv_split
+              ? std::max<int32_t>(1, kv_len / min_split_kv_len)
+              : 1;
+      coalesced_tasks += static_cast<int64_t>(q_tiles) * kv_splits *
+                         (input.num_heads_q / group);
+    }
+    const bool enable_q_coalesce = coalesced_tasks >= min_coalesced_tasks;
 
     struct PartitionItem {
       int32_t req_id;
@@ -509,7 +543,7 @@ class AttentionScheduler {
         result.head_stride =
             std::gcd(result.head_stride, request_q_head_group(req_id));
         const int32_t max_num_q_token_per_iter =
-            max_num_q_per_iter / request_q_head_group(req_id);
+            q_tile_step(req_id, enable_q_coalesce);
         const int32_t seq_len = input.seq_lens[req_id];
         const int32_t q_token_num = request_q_token_num(req_id);
         const bool req_causal = request_causal(req_id);
@@ -552,7 +586,7 @@ class AttentionScheduler {
       for (int32_t req_id = 0; req_id < input.num_reqs; ++req_id) {
         const int32_t request_group = request_q_head_group(req_id);
         const int32_t max_num_q_token_per_iter =
-            max_num_q_per_iter / request_group;
+            q_tile_step(req_id, enable_q_coalesce);
         const int32_t default_tile_token_num =
             default_tile_size / request_group;
         const int32_t seq_len = input.seq_lens[req_id];
@@ -884,6 +918,8 @@ class AttentionScheduler {
            ++item_idx) {
         ReductionWorkItemGroup& item =
             metadata_ptr->reduction_items_ptr[item_idx];
+        TORCH_CHECK_LE(item.q_token_id_num * item.q_head_num,
+                       MaxCoalesceQTileMult * max_num_q_per_iter);
         item.scratch_offset = reduction_scratchpad_size;
         sc.update(item.scratch_offset, item.split_num, input.head_dim,
                   item.q_token_id_num * item.q_head_num,
@@ -2045,6 +2081,18 @@ class AttentionMainLoop {
                 }
               }
 
+              for (int32_t q_off = 0, q_iter_idx = 0;
+                   q_off < actual_q_token_num;
+                   q_off += curr_max_q_token_num_per_iter, ++q_iter_idx) {
+                if (first_iter_flag[q_iter_idx]) {
+                  const int32_t n = std::min(curr_max_q_token_num_per_iter,
+                                             actual_q_token_num - q_off);
+                  std::fill_n(
+                      partial_q_buffer + q_off * curr_q_heads_per_kv * head_dim,
+                      n * curr_q_heads_per_kv * head_dim, 0.0f);
+                }
+              }
+
               // write back partial results to output buffer or reduction buffer
               {
                 if (curr_spilt_id == -1) {
@@ -2139,11 +2187,12 @@ class AttentionMainLoop {
 #ifdef DEFINE_FAST_EXP
     DEFINE_FAST_EXP
 #endif
-    // restrict curr_head_num <= max_q_head_num_per_iter in the scheduler
+    constexpr int64_t max_reduce_head_num =
+        AttentionScheduler::MaxCoalesceQTileMult * max_q_head_num_per_iter;
     // elems in split_max_buffer, split_sum_buffer are not cache alignment, use
     // local buffers to reduce false-sharing
-    alignas(64) float local_max[max_q_head_num_per_iter];
-    alignas(64) float local_sum[max_q_head_num_per_iter];
+    alignas(64) float local_max[max_reduce_head_num];
+    alignas(64) float local_sum[max_reduce_head_num];
     const int32_t stats_stride =
         AttentionScratchPad::reduction_stats_stride(head_num_per_split);
 
